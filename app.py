@@ -3,7 +3,10 @@ from urllib.parse import urlparse, parse_qs
 
 import streamlit as st
 from groq import Groq, AuthenticationError, RateLimitError
-from youtube_transcript_api import YouTubeTranscriptApi, NoTranscriptFound
+from youtube_transcript_api import (
+    YouTubeTranscriptApi, NoTranscriptFound, TranscriptsDisabled,
+    IpBlocked, RequestBlocked, VideoUnavailable, VideoUnplayable,
+)
 
 MODEL = "openai/gpt-oss-20b"
 MAX_CHARS = 16000
@@ -32,8 +35,23 @@ def get_transcript(url):
     try:
         captions = api.fetch(video_id, languages=["en", "en-US", "en-GB"])
     except NoTranscriptFound:
-        captions = next(iter(api.list(video_id))).fetch()
+        available = list(api.list(video_id))
+        if not available:
+            raise ValueError("No available caption tracks. Paste a transcript instead.")
+        captions = available[0].fetch()
     return " ".join(item.text for item in captions)
+
+
+def transcript_error_message(error):
+    if isinstance(error, (IpBlocked, RequestBlocked)):
+        return "YouTube blocked requests from this hosting server. Copy the transcript from YouTube and paste it below."
+    if isinstance(error, (TranscriptsDisabled, NoTranscriptFound)):
+        return "No accessible captions were found for this video. Paste a transcript below if you have one."
+    if isinstance(error, (VideoUnavailable, VideoUnplayable)):
+        return "This video is unavailable to the transcript service. Check the link or paste a transcript below."
+    if isinstance(error, ValueError):
+        return str(error)
+    return f"Automatic caption retrieval failed ({type(error).__name__}). Paste a transcript below."
 
 
 def ask_groq(api_key, transcript, task, history=None):
@@ -82,11 +100,18 @@ for key, default in {"transcript": "", "summary": "", "history": []}.items():
         st.session_state[key] = default
 
 source = st.radio("Choose input method", ["YouTube link", "Paste transcript"])
+video_url = ""
 if source == "YouTube link":
     video_url = st.text_input("Enter YouTube video link")
-else:
-    pasted = st.text_area("Paste video transcript", height=220)
+    st.caption("Automatic captions may be blocked on cloud hosting. You can paste a transcript below instead.")
 
+pasted = st.text_area(
+    "Paste video transcript" if source == "Paste transcript" else "Paste transcript (optional fallback)",
+    height=220,
+    key="manual_transcript",
+    help="If you enter text here, the app uses that text instead of fetching YouTube captions."
+)
+st.caption("On YouTube, expand the video description and select Show transcript, then copy the text here.")
 st.caption(f"This starter version supports up to {MAX_CHARS:,} transcript characters per summary.")
 
 if st.button("Generate Summary", type="primary"):
@@ -94,30 +119,34 @@ if st.button("Generate Summary", type="primary"):
         st.warning("Please enter your Groq API key in Configuration.")
     else:
         with st.spinner("Preparing your video summary..."):
-            try:
-                transcript = (get_transcript(video_url) if source == "YouTube link"
-                              else pasted.strip())
-            except ValueError as error:
-                st.error(str(error))
-                transcript = ""
-            except Exception:
-                st.error("Could not retrieve captions. Choose Paste transcript instead.")
-                transcript = ""
-            if not transcript.strip():
-                st.warning("A non-empty transcript is required.")
-            elif len(transcript) > MAX_CHARS:
-                st.warning("Transcript too long. Paste a shorter section and summarize in parts.")
+            transcript = None
+            if pasted.strip():
+                transcript = pasted.strip()
+            elif source == "Paste transcript":
+                st.warning("Please paste a transcript before generating a summary.")
+            elif not video_url.strip():
+                st.warning("Please enter a YouTube video link or paste a transcript.")
             else:
                 try:
-                    summary = ask_groq(api_key, transcript,
-                        "Create a clear, concise Markdown summary with exactly these "
-                        "three headings: Overview, Key Points (bullet list), and Conclusion. "
-                        "Preserve important facts and do not invent details.")
-                    st.session_state.transcript = transcript
-                    st.session_state.summary = summary
-                    st.session_state.history = []
+                    transcript = get_transcript(video_url).strip()
+                    if not transcript:
+                        st.warning("YouTube returned empty captions. Paste a transcript below instead.")
                 except Exception as error:
-                    show_api_error(error)
+                    st.error(transcript_error_message(error))
+            if transcript:
+                if len(transcript) > MAX_CHARS:
+                    st.warning("Transcript too long. Paste a shorter section and summarize in parts.")
+                else:
+                    try:
+                        summary = ask_groq(api_key, transcript,
+                            "Create a clear, concise Markdown summary with exactly these "
+                            "three headings: Overview, Key Points (bullet list), and Conclusion. "
+                            "Preserve important facts and do not invent details.")
+                        st.session_state.transcript = transcript
+                        st.session_state.summary = summary
+                        st.session_state.history = []
+                    except Exception as error:
+                        show_api_error(error)
 
 if st.session_state.summary:
     st.subheader("Video Summary")
